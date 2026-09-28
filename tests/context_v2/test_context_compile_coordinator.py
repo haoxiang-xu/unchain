@@ -29,6 +29,7 @@ from unchain.journal import (
     EventCursor,
     GenerationRef,
     JournalEvent,
+    JournalPage,
     OperationRef,
     ResourceRef,
     SemanticEventDraft,
@@ -88,7 +89,25 @@ class SnapshotJournal(BoundExecutionJournal):
         raise AssertionError(f"unexpected append: {request}")
 
     def read(self, *, after=None, limit=100):
-        raise AssertionError(f"live read is forbidden: {after}, {limit}")
+        if after is None:
+            start = 0
+        else:
+            if (
+                after.store_seq > len(self.events)
+                or self.events[after.store_seq - 1].event_id != after.event_id
+            ):
+                raise RuntimeError("journal cursor is invalid")
+            start = after.store_seq
+        events = self.events[start : start + limit]
+        return JournalPage(
+            events=events,
+            next_cursor=(
+                EventCursor(events[-1].store_seq, events[-1].event_id)
+                if events
+                else after
+            ),
+            has_more=start + len(events) < len(self.events),
+        )
 
     def capture_snapshot(self, *, max_events=10_000, max_bytes=32 * 1024 * 1024):
         del max_events, max_bytes

@@ -38,6 +38,7 @@ from .compiler import (
 from .models import ContextCompileRequest
 from .artifacts import ArtifactService
 from .request_factory import _graph_seed_projections
+from .journal_view_cache import JournalSnapshotSource, RunLocalJournalViewCache
 from .model_projection import (
     ContextModelProjectionError,
     ModelContextProjection,
@@ -740,6 +741,7 @@ class ContextCompileCoordinator:
         partial_attempt_sink: Callable[[ContextCompileRequest, Exception], None],
         model_projection: ModelContextProjection | None = None,
         artifacts: ArtifactService | None = None,
+        journal_snapshot_source: JournalSnapshotSource | None = None,
     ) -> None:
         if not isinstance(journal, BoundExecutionJournal):
             raise TypeError("journal must be a BoundExecutionJournal")
@@ -776,6 +778,16 @@ class ContextCompileCoordinator:
         self._build_repository = build_repository
         self._partial_attempt_sink = partial_attempt_sink
         self._model_projection = model_projection
+        if journal_snapshot_source is None:
+            journal_snapshot_source = RunLocalJournalViewCache.for_journal(journal)
+        if (
+            not callable(getattr(journal_snapshot_source, "capture_snapshot", None))
+            or getattr(journal_snapshot_source, "journal", None) is not journal
+        ):
+            raise ContextCompileCoordinatorError(
+                "journal snapshot source does not match the bound journal"
+            )
+        self._journal_snapshot_source = journal_snapshot_source
 
     @property
     def journal(self) -> BoundExecutionJournal:
@@ -810,7 +822,7 @@ class ContextCompileCoordinator:
                     "context repository execution scope does not match the request"
                 )
         try:
-            snapshot = self._journal.capture_snapshot()
+            snapshot = self._journal_snapshot_source.capture_snapshot()
             prepared_request, journal_view = _prepare_journal_view(
                 request=request,
                 snapshot=snapshot,
