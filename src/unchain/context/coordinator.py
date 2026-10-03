@@ -36,6 +36,7 @@ from .compiler import (
     project_canonical_journal_messages,
 )
 from .models import ContextCompileRequest
+from .node_memory_view import NodeMemoryView
 from .artifacts import ArtifactService
 from .request_factory import _graph_seed_projections
 from .model_projection import (
@@ -79,6 +80,13 @@ _DURABLE_INTERNAL_EVENT_TYPES = frozenset(
         "tool.catalog_snapshot",
         "provider.wire_snapshot",
         "provider.turn_result",
+        "context.node_memory_view",
+        "context.compression_intent",
+        "context.compression_result",
+        "skeleton.workflow_execution.saved",
+        "skeleton.kernel_result.saved",
+        "skeleton.hook_phase.receipt",
+        "tool.hook_raw.sealed",
     }
 )
 
@@ -344,6 +352,7 @@ def _prepare_journal_view(
     request: ContextCompileRequest,
     snapshot: JournalSnapshot,
     artifacts: ArtifactService | None = None,
+    node_memory_view: NodeMemoryView | None = None,
 ) -> tuple[ContextCompileRequest, _PreparedJournalView]:
     if not isinstance(snapshot, JournalSnapshot):
         raise ContextCompileCoordinatorError("journal did not return a JournalSnapshot")
@@ -362,6 +371,15 @@ def _prepare_journal_view(
         for event in snapshot.events
         if event.attempt.generation.generation_id == generation_id
     )
+    if node_memory_view is not None:
+        if (node_memory_view.attempt.generation.execution_id != request.execution_id
+                or node_memory_view.attempt.generation.generation_id != request.generation_id
+                or node_memory_view.attempt.attempt_id != request.attempt_id):
+            raise ContextCompileCoordinatorError("node memory view request scope mismatch")
+        try:
+            generation_events = node_memory_view.select(snapshot)
+        except (TypeError, ValueError) as exc:
+            raise ContextCompileCoordinatorError("node memory view is invalid") from exc
     semantic_receipt_events = tuple(
         event
         for event in generation_events
@@ -643,6 +661,7 @@ def _verify_checkpoint_consumption(
     compiled: _ContextCompilePass,
     checkpoint: CheckpointRequest,
     prepared: PreparedCheckpoint,
+    compression: dict | None = None,
 ) -> _CheckpointConsumption:
     if len(compiled.consumptions) != 1:
         raise ContextCompileCoordinatorError(
@@ -664,6 +683,7 @@ def _verify_checkpoint_consumption(
         checkpoint_ref=prepared.checkpoint_ref,
         request=checkpoint,
         omitted_complete_turns=consumption.omitted_complete_turns,
+        compression=compression,
     )
     messages = compiled.result.messages
     if (
@@ -740,6 +760,8 @@ class ContextCompileCoordinator:
         partial_attempt_sink: Callable[[ContextCompileRequest, Exception], None],
         model_projection: ModelContextProjection | None = None,
         artifacts: ArtifactService | None = None,
+        node_memory_view: NodeMemoryView | None = None,
+        compression_service=None,
     ) -> None:
         if not isinstance(journal, BoundExecutionJournal):
             raise TypeError("journal must be a BoundExecutionJournal")
@@ -770,6 +792,19 @@ class ContextCompileCoordinator:
         ):
             raise ContextCompileCoordinatorError("artifact service scope mismatch")
         self._artifacts = artifacts
+        if node_memory_view is not None and (
+            type(node_memory_view) is not NodeMemoryView
+            or node_memory_view.attempt.generation.execution_id != journal.execution_id
+        ):
+            raise ContextCompileCoordinatorError("node memory view scope mismatch")
+        self._node_memory_view = node_memory_view
+        if compression_service is not None:
+            from .compression import ContextCompressionService
+            if (type(compression_service) is not ContextCompressionService
+                    or compression_service.journal is not journal
+                    or node_memory_view is None or compression_service.attempt != node_memory_view.attempt):
+                raise ContextCompileCoordinatorError("compression requires an exact node-bound service")
+        self._compression_service = compression_service
         self._compiler = ContextCompiler()
         self._journal = journal
         self._checkpoint_repository = checkpoint_repository
@@ -780,6 +815,14 @@ class ContextCompileCoordinator:
     @property
     def journal(self) -> BoundExecutionJournal:
         return self._journal
+
+    @property
+    def node_memory_view(self) -> NodeMemoryView | None:
+        return self._node_memory_view
+
+    @property
+    def compression_service(self):
+        return self._compression_service
 
     @property
     def model_projection(self) -> ModelContextProjection | None:
@@ -815,6 +858,7 @@ class ContextCompileCoordinator:
                 request=request,
                 snapshot=snapshot,
                 artifacts=self._artifacts,
+                node_memory_view=self._node_memory_view,
             )
             self._verify_input_trigger_claim(request, journal_view.input_receipt)
             first = self._compile_pass(prepared_request)
@@ -835,6 +879,8 @@ class ContextCompileCoordinator:
             raise error
 
         final = first
+        build_snapshot = journal_view.snapshot
+        compression = None
         consumptions: tuple[_CheckpointConsumption, ...] = ()
         if first.result.checkpoint_requests:
             checkpoint_request = first.result.checkpoint_requests[0]
@@ -844,6 +890,23 @@ class ContextCompileCoordinator:
                     checkpoint=checkpoint_request,
                     view=journal_view,
                 )
+                if self._compression_service is not None:
+                    budget = prepared_request.budget
+                    target_tokens = min(256, max(32, budget.available_input_tokens // 8))
+                    compression = self._compression_service.compress(checkpoint_request,
+                        materialization.source_messages, target_tokens=target_tokens)
+                    build_snapshot = self._compression_service.source_snapshot(compression)
+                    package = json.loads(materialization.summary)
+                    package["schema"] = "unchain.context_checkpoint_payload.v3"
+                    package["compression"] = compression
+                    content = _canonical_bytes(package)
+                    if len(content) > MAX_CHECKPOINT_PAYLOAD_BYTES:
+                        raise ContextCompileCoordinatorError("compressed checkpoint package exceeds limit")
+                    operation_payload = {"checkpoint_request": checkpoint_request.to_dict(),
+                        "summary_sha256": hashlib.sha256(content).hexdigest(),
+                        "refs": [ref.to_dict() for ref in materialization.refs]}
+                    materialization = replace(materialization, summary=content.decode("utf-8"),
+                        operation=_operation("context-checkpoint." + compression["operation_id"], operation_payload))
             except Exception as error:
                 self._mark_partial(request, error)
                 raise
@@ -863,12 +926,14 @@ class ContextCompileCoordinator:
                     checkpoint_binding=_CheckpointBinding(
                         request=checkpoint_request,
                         checkpoint_ref=prepared.checkpoint_ref,
+                        compression=compression,
                     ),
                 )
                 consumption = _verify_checkpoint_consumption(
                     compiled=final,
                     checkpoint=checkpoint_request,
                     prepared=prepared,
+                    compression=compression,
                 )
             except Exception as error:
                 self._mark_partial(request, error)
@@ -906,7 +971,7 @@ class ContextCompileCoordinator:
         try:
             recorded = self._record_build(
                 model_result,
-                snapshot=journal_view.snapshot,
+                snapshot=build_snapshot,
                 consumptions=consumptions,
                 trigger_cursor=EventCursor(
                     store_seq=journal_view.input_receipt.store_seq,

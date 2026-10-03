@@ -91,7 +91,7 @@ _GRAPH_INTERACTION_RESOLUTION_EVENT_TYPES = INTERACTION_RESOLUTIONS
 _ATTEMPT_TERMINAL_EVENT_TYPES = CANONICAL_ATTEMPT_TERMINALS
 _TOOL_INTENT_EVENT_TYPES = frozenset({"tool_call"})
 _TOOL_STARTED_EVENT_TYPES = frozenset({"tool.started"})
-_TOOL_SEALED_EVENT_TYPES = frozenset({"tool.subagent_completion.sealed"})
+_TOOL_SEALED_EVENT_TYPES = frozenset({"tool.subagent_completion.sealed", "tool.hook_raw.sealed"})
 _TOOL_RESULT_EVENT_TYPES = frozenset({"tool.result", "tool_result"})
 _TOOL_LIFECYCLE_EVENT_TYPES = (
     _TOOL_INTENT_EVENT_TYPES
