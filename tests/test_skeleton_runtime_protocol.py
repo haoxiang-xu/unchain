@@ -15,6 +15,8 @@ MANIFEST_SCHEMA = "unchain.runtime_protocol_manifest.v1"
 DIGEST_DOMAIN = b"unchain.runtime_protocol_manifest.v1\\u0000"
 SKELETON_FEATURES = [
     "code_python_v1",
+    "document_layout_v1",
+    "document_presentation_v1",
     "draft_diagnostics_v1",
     "durable_exclusive_dag_v2",
     "end_only_root_completion_v1",
@@ -36,6 +38,7 @@ SKELETON_FEATURES = [
     "subagent_native_observation_v1",
     "subagent_tool_settlement_projection_v1",
     "tool_call_v1",
+    "workflow_parameters_v1",
 ]
 # Frozen from dev d2aa98f5's actual producer before integrating BC-019. These
 # independent expected wire values retain the newer dev features as well.
@@ -94,7 +97,7 @@ def _expected_skeleton_protocol():
         "features": SKELETON_FEATURES,
         "id": "skeleton_execution",
         "major": 1,
-        "minor": 8,
+        "minor": 11,
     }
 
 
@@ -105,7 +108,7 @@ def test_actual_runtime_advertises_exact_closed_skeleton_execution_v1():
     assert protocol == _expected_skeleton_protocol()
     assert type(protocol["major"]) is int
     assert type(protocol["minor"]) is int
-    assert len(protocol["features"]) == len(set(protocol["features"])) == 22
+    assert len(protocol["features"]) == len(set(protocol["features"])) == 25
     assert protocol["features"] == sorted(
         protocol["features"], key=lambda item: item.encode("utf-8"),
     )

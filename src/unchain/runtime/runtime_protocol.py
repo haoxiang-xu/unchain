@@ -318,9 +318,11 @@ _PROTOCOLS = (
     RuntimeProtocol(
         id="skeleton_execution",
         major=1,
-        minor=8,
+        minor=11,
         features=(
             "code_python_v1",
+            "document_layout_v1",
+            "document_presentation_v1",
             "draft_diagnostics_v1",
             "durable_exclusive_dag_v2",
             "end_only_root_completion_v1",
@@ -342,6 +344,7 @@ _PROTOCOLS = (
             "subagent_native_observation_v1",
             "subagent_tool_settlement_projection_v1",
             "tool_call_v1",
+            "workflow_parameters_v1",
         ),
     ),
     RuntimeProtocol(
