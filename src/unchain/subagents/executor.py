@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from ..durability import is_durable_persistence_failure
+from .completion import SubagentHandoffContractError
 from .types import SubagentResult
 
 
@@ -26,6 +27,7 @@ class SubagentExecutor:
         batch_failure = failure_event or threading.Event()
         failure_lock = threading.Lock()
         first_durable_failure: list[BaseException] = []
+        first_contract_failure: list[BaseException] = []
         first_ordinary_failure: list[BaseException] = []
 
         def _run_guarded(index: int, item: dict) -> SubagentResult:
@@ -34,11 +36,15 @@ class SubagentExecutor:
             try:
                 return run_item(index, item)
             except BaseException as error:  # noqa: BLE001 - Future boundary
-                if is_durable_persistence_failure(error):
+                if is_durable_persistence_failure(error) or isinstance(error, SubagentHandoffContractError):
                     with failure_lock:
-                        if not first_durable_failure:
-                            first_durable_failure.append(error)
-                            batch_failure.set()
+                        failures = (
+                            first_durable_failure if is_durable_persistence_failure(error)
+                            else first_contract_failure
+                        )
+                        if not failures:
+                            failures.append(error)
+                        batch_failure.set()
                 raise
 
         max_workers = max(1, min(int(self.max_parallel_workers), len(items)))
@@ -57,19 +63,19 @@ class SubagentExecutor:
                     try:
                         results[index] = future.result()
                     except concurrent.futures.CancelledError:
-                        if first_durable_failure:
+                        if first_durable_failure or first_contract_failure:
                             continue
                         raise
                     except BaseException as error:  # noqa: BLE001 - Future boundary
                         # Join running workers before propagating the original
                         # failure; a durable failure takes precedence below.
-                        if is_durable_persistence_failure(error):
+                        if is_durable_persistence_failure(error) or isinstance(error, SubagentHandoffContractError):
                             batch_failure.set()
                             for pending in futures:
                                 if pending is not future:
                                     pending.cancel()
                             continue
-                        if first_durable_failure:
+                        if first_durable_failure or first_contract_failure:
                             continue
                         if not first_ordinary_failure:
                             first_ordinary_failure.append(error)
@@ -86,6 +92,8 @@ class SubagentExecutor:
                         )
         if first_durable_failure:
             raise first_durable_failure[0]
+        if first_contract_failure:
+            raise first_contract_failure[0]
         if first_ordinary_failure:
             raise first_ordinary_failure[0]
         return [result if isinstance(result, SubagentResult) else SubagentResult(mode="worker", agent_name="", template_name=None, status="failed", error="worker execution failed") for result in results]

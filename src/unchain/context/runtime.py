@@ -188,7 +188,7 @@ class ContextSubagentCompletionSink:
     call_id: str
 
     def __post_init__(self) -> None:
-        if type(self._runtime) is not ContextRuntime:
+        if not isinstance(self._runtime, ContextRuntime):
             raise TypeError("subagent completion sink requires ContextRuntime")
         if not isinstance(self.parent_attempt, AttemptRef):
             object.__setattr__(

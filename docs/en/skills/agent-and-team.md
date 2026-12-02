@@ -38,6 +38,28 @@ This chapter documents the high-level orchestration surface: how a single `Agent
 - Per-call overrides on `Agent.run()`: `max_iterations`, `payload`, `callback`, `on_tool_confirm`, `on_human_input`, `on_max_iterations`, `session_id`, `memory_namespace`, `tool_runtime_config`.
 - Completion policy is opt-in through `PoliciesModule(completion_policy=...)`. Without it, `PreparedAgent` returns the first completed `KernelRunResult`; the kernel loop does not perform hidden repair turns.
 
+## Durable child handoff contract
+
+Factory-backed Context runtimes share one `ContextSubagentCompletionSink` and
+one input/completion factory, including `TaskStateContextRuntime`. The historical
+task-state sink name remains an alias. `DurableSubagentCompletionSink` in
+`unchain.subagents.completion` specifies preparation and recording together;
+missing required capabilities raise `SubagentHandoffContractError` before child
+execution. Its safe diagnostic contains code, phase, missing capabilities and
+provider/sink types, without task text.
+
+Each invocation is bound to its parent run and tool-call ID. Exact completed
+invocations may replay; changed identity, cancellation and started work without
+a reusable completion cannot silently rerun. `DurabilityModule` propagates the
+identical parent runtime independently of ephemeral semantic memory. Nested
+graph adapters must preserve its store and the borrowed execution guard.
+
+`SubagentModule` supplies the original host observer for child events. A child
+persists through its own Context runtime; forwarding its events must not cause
+the parent to persist them again. Explicitly absent observers remain absent.
+Native Skeleton children retain their own graph completion and waiting rules;
+nonfactory Context and legacy recording-only observers remain separate paths.
+
 ## Common gotchas
 
 - `Agent.run()` returns a single `KernelRunResult` (frozen dataclass), not a tuple of `(messages, bundle)`.
