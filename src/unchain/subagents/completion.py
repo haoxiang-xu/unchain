@@ -24,9 +24,11 @@ class DurableSubagentCompletionSink(Protocol):
         self, *, child_run_id: str, child_id: str, mode: str,
         lineage: list[str], template_name: str | None,
         input_messages: str | list[dict[str, Any]],
-    ) -> SubagentInputPreparation: ...
+    ) -> SubagentInputPreparation:
+        """Prepare the exact child input before dispatch or recovery."""
 
-    def record(self, *, child_run_id: str, result: SubagentResult) -> Any: ...
+    def record(self, *, child_run_id: str, result: SubagentResult) -> Any:
+        """Persist the completion bound to the prepared child invocation."""
 
 
 class SubagentHandoffContractError(RuntimeError):

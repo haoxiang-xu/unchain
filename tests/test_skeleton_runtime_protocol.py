@@ -41,7 +41,8 @@ SKELETON_FEATURES = [
     "workflow_parameters_v1",
 ]
 # Frozen from dev d2aa98f5's actual producer before integrating BC-019. These
-# independent expected wire values retain the newer dev features as well.
+# independent expected wire values retain the newer dev features as well,
+# including the coordinated durable subagent handoff contract.
 BASELINE_FEATURES = {
     "context_memory": [
         "artifact_handoff", "canonical_journal",
@@ -53,7 +54,8 @@ BASELINE_FEATURES = {
         "historical_evidence_guidance_v1",
         "interaction_resolution_compat", "long_term_promotion", "memory_curator",
         "memory_toolkit", "memory_workspace", "provider_context_limit_recovery_v1",
-        "small_tool_output_inline_v1", "tool_output_management_v1",
+        "small_tool_output_inline_v1", "subagent_handoff_contract_v1",
+        "tool_output_management_v1",
     ],
     "durable_interaction": [
         "cancel_pending", "expected_interaction_id_cas", "fresh_run_lineage",
