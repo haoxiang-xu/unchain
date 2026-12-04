@@ -18,6 +18,13 @@ from ..tools.runtime import ToolRuntimeOutcome, ToolRuntimePlugin
 from ..kernel.types import ToolCall
 from ..kernel.run_ledger import child_run_identity
 from .communication import AgentCommunicationRuntime, AgentThreadRecord
+from .completion import (
+    SubagentHandoffContractError,
+    contract_error_details,
+    durable_handoff_required,
+    validate_completion_sink,
+    validate_input_preparation,
+)
 from .executor import SubagentExecutor
 from .types import SubagentPolicy, SubagentResult, SubagentState, SubagentTemplate, SubagentWaitSignal
 
@@ -49,6 +56,7 @@ _WAITING_RUN_STATUSES = {
     "awaiting_human_input",
     "awaiting_interaction",
 }
+_UNSET_CHILD_EVENT_CALLBACK = object()
 
 
 class _ChildRunError(RuntimeError):
@@ -319,6 +327,9 @@ class SubagentToolPlugin(ToolRuntimePlugin):
     policy: SubagentPolicy
     executor: SubagentExecutor
     runtime_context: AgentRuntimeContext | None = None
+    # Child events already have their own durable owner. Production builders
+    # supply the unwrapped host observer, including an explicit None.
+    child_event_callback: Any = _UNSET_CHILD_EVENT_CALLBACK
 
     @property
     def template_map(self) -> dict[str, SubagentTemplate]:
@@ -419,6 +430,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                 handled=True,
                 tool_result={
                     "error": str(exc),
+                    **contract_error_details(exc),
                     "tool": tool_call.name,
                 },
             )
@@ -573,26 +585,55 @@ class SubagentToolPlugin(ToolRuntimePlugin):
             return None
         parent_spec = getattr(self.parent_agent, "spec", None)
         parent_modules = tuple(getattr(parent_spec, "modules", ()) or ())
+        child_modules = tuple(
+            getattr(getattr(agent, "spec", None), "modules", ()) or ()
+        )
+        required = durable_handoff_required((*parent_modules, *child_modules))
         providers = tuple(
             module
             for module in parent_modules
-            if callable(getattr(module, "prepare_subagent_completion_sink", None))
-            and bool(
+            if bool(
                 getattr(module, "subagent_completion_provider_enabled", True)
+            )
+            and (
+                hasattr(module, "prepare_subagent_completion_sink")
+                or durable_handoff_required((module,))
             )
         )
         if not providers:
+            if required:
+                raise SubagentHandoffContractError(
+                    phase="admission", missing_capabilities=("completion_provider",),
+                )
             return None
         if len(providers) != 1:
-            raise ValueError(
-                "parent must define exactly one subagent completion provider"
+            raise SubagentHandoffContractError(
+                phase="admission", missing_capabilities=("unique_completion_provider",),
+            )
+        provider = providers[0]
+        resolve = getattr(provider, "prepare_subagent_completion_sink", None)
+        if not callable(resolve):
+            raise SubagentHandoffContractError(
+                phase="admission", missing_capabilities=("prepare_subagent_completion_sink",),
+                provider=provider,
             )
         harness_context = getattr(context, "harness_context", None)
         if harness_context is None:
+            if required:
+                raise SubagentHandoffContractError(
+                    phase="admission", missing_capabilities=("harness_context",),
+                    provider=provider,
+                )
             return None
-        return providers[0].prepare_subagent_completion_sink(
-            harness_context,
-            call_id=tool_call.call_id,
+        return validate_completion_sink(
+            resolve(harness_context, call_id=tool_call.call_id),
+            required=required, provider=provider,
+            expected_call_id=tool_call.call_id,
+            expected_parent_attempt_id=getattr(context, "run_id", None),
+            expected_execution_id=(
+                self.runtime_context.identity.execution_id
+                if self.runtime_context is not None else None
+            ),
         )
 
     def _build_child_run_id(
@@ -675,9 +716,24 @@ class SubagentToolPlugin(ToolRuntimePlugin):
         provider_turn_ownership_factory: Any = None,
     ) -> SubagentResult:
         _assert_batch_active(batch_failure_event)
+        if execution_guard is not None:
+            execution_guard.assert_active()
         child_modules = tuple(
             getattr(getattr(agent, "spec", None), "modules", ()) or ()
         )
+        from ..context.runtime import ContextSubagentCompletionSink
+
+        parent_modules = tuple(
+            getattr(getattr(self.parent_agent, "spec", None), "modules", ()) or ()
+        )
+        durable_required = (
+            getattr(agent, "manages_subagent_completion", False) is not True
+            and (
+                durable_handoff_required((*parent_modules, *child_modules))
+                or isinstance(completion_sink, ContextSubagentCompletionSink)
+            )
+        )
+        validate_completion_sink(completion_sink, required=durable_required)
         runtime_context_required = any(
             bool(getattr(module, "requires_runtime_context", False))
             for module in child_modules
@@ -695,6 +751,19 @@ class SubagentToolPlugin(ToolRuntimePlugin):
         normalized_parent_context_v2_execution_id = str(
             parent_context_v2_execution_id or ""
         ).strip()
+        if normalized_parent_context_v2_execution_id:
+            expected_execution_id = (
+                parent_runtime_context.identity.execution_id
+                if parent_runtime_context is not None
+                else (
+                    completion_sink.parent_attempt.generation.execution_id
+                    if durable_required else ""
+                )
+            )
+            if expected_execution_id and normalized_parent_context_v2_execution_id != expected_execution_id:
+                raise SubagentRuntimeContextError(
+                    "caller changed the parent runtime execution identity"
+                )
         effective_session_id = session_id
         prepare_input = getattr(completion_sink, "prepare_input", None)
         if callable(prepare_input):
@@ -706,6 +775,13 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                 template_name=template_name,
                 input_messages=input_messages,
             )
+            if durable_required:
+                validate_input_preparation(
+                    preparation, sink=completion_sink, child_run_id=child_run_id,
+                    child_id=child_id, mode=mode, lineage=lineage,
+                    template_name=template_name, input_messages=input_messages,
+                    parent_runtime_context=parent_runtime_context,
+                )
             prepared_execution_id = str(
                 getattr(preparation, "execution_id", "") or ""
             ).strip()
@@ -723,6 +799,16 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "execution identity"
                 )
             effective_session_id = prepared_execution_id
+            if (
+                normalized_parent_context_v2_execution_id
+                and prepared_execution_id != normalized_parent_context_v2_execution_id
+            ):
+                raise SubagentRuntimeContextError(
+                    "durable subagent input changed its parent Context V2 execution identity"
+                )
+            _assert_batch_active(batch_failure_event)
+            if execution_guard is not None:
+                execution_guard.assert_active()
             recovered_result = getattr(preparation, "recovered_result", None)
             if recovered_result is not None:
                 if type(recovered_result) is not SubagentResult:
@@ -800,8 +886,13 @@ class SubagentToolPlugin(ToolRuntimePlugin):
         def _child_callback(event: dict[str, Any]) -> None:
             if not _observe_child_event(event):
                 return None
-            if callable(callback):
-                callback(event)
+            observer = (
+                callback
+                if self.child_event_callback is _UNSET_CHILD_EVENT_CALLBACK
+                else self.child_event_callback
+            )
+            if callable(observer):
+                observer(event)
 
         def _captured_delta() -> dict[str, Any]:
             return {"blackboards": copy.deepcopy(captured_state.blackboards)} if captured_state.blackboards else {}
@@ -1076,6 +1167,8 @@ class SubagentToolPlugin(ToolRuntimePlugin):
         child_run_id = self._build_child_run_id(
             session_id=context.session_id or context.run_id,
             child_id=child_id,
+            parent_run_id=context.run_id,
+            call_id=tool_call.call_id,
         )
         running_record = AgentThreadRecord(
             thread_id=child_id,
@@ -1190,6 +1283,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "status": "failed",
                     "lineage": list(lineage),
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
                 state_updates={"subagent_state": failed_state},
             )
@@ -1299,6 +1393,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "mode": "agent_message",
                     "status": "failed",
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
             )
 
@@ -1325,6 +1420,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "status": "failed",
                     "thread_id": record.thread_id,
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
             )
 
@@ -1342,6 +1438,8 @@ class SubagentToolPlugin(ToolRuntimePlugin):
         child_run_id = self._build_child_run_id(
             session_id=record.session_id,
             child_id=record.agent_id,
+            parent_run_id=context.run_id,
+            call_id=tool_call.call_id,
         )
         self._emit_subagent_event(
             context,
@@ -1435,6 +1533,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "thread_id": record.thread_id,
                     "message": message.to_dict(),
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
                 state_updates={"subagent_state": failed_state},
             )
@@ -1913,6 +2012,8 @@ class SubagentToolPlugin(ToolRuntimePlugin):
         child_run_id = self._build_child_run_id(
             session_id=context.session_id or context.run_id,
             child_id=child_id,
+            parent_run_id=context.run_id,
+            call_id=tool_call.call_id,
         )
         frame = {
             "frame_id": child_run_id,
@@ -2011,6 +2112,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     },
                     "summary": str(exc),
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
                 state_updates={"subagent_state": failed_state},
             )
@@ -2179,6 +2281,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "status": "failed",
                     "lineage": list(lineage),
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
                 state_updates={"subagent_state": failed_state},
             )
@@ -2326,6 +2429,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "status": "failed",
                     "lineage": list(lineage),
                     "error": str(exc),
+                    **contract_error_details(exc),
                 },
                 state_updates={"subagent_state": failed_state},
             )
@@ -2511,6 +2615,8 @@ class SubagentToolPlugin(ToolRuntimePlugin):
             worker_run_id = self._build_child_run_id(
                 session_id=context.session_id or context.run_id,
                 child_id=child_id,
+                parent_run_id=context.run_id,
+                call_id=tool_call.call_id,
             )
             prepared_items.append(
                 {
@@ -2523,6 +2629,9 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     "template_name": template_name,
                     "output_mode": output_mode,
                     "agent": child,
+                    "completion_sink": self._subagent_completion_sink(
+                        context, tool_call, child,
+                    ),
                     "session_id": session_id,
                     "memory_namespace": memory_namespace if memory_policy == "scoped_persistent" else "",
                 }
@@ -2563,11 +2672,7 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                     on_max_iterations=context.event.get("on_max_iterations"),
                     execution_guard=getattr(context, "execution_guard", None),
                     batch_failure_event=batch_failure_event,
-                    completion_sink=self._subagent_completion_sink(
-                        context,
-                        tool_call,
-                        item["agent"],
-                    ),
+                    completion_sink=item["completion_sink"],
                     parent_run_bundle_identity=self._parent_run_bundle_identity(context),
                     provider_turn_ownership_factory=(
                         self._parent_provider_turn_ownership_factory(context)
@@ -2583,6 +2688,9 @@ class SubagentToolPlugin(ToolRuntimePlugin):
                 if isinstance(exc, SubagentWaitSignal):
                     raise
                 if is_durable_persistence_failure(exc):
+                    raise
+                if isinstance(exc, SubagentHandoffContractError):
+                    batch_failure_event.set()
                     raise
                 result = SubagentResult(
                     mode="worker",
