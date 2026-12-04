@@ -16,6 +16,7 @@ from ..kernel.provider_replay import (
     tool_schema_manifest,
 )
 from ..kernel.types import ModelTurnResult, ToolCall
+from ..kernel.anthropic_toolsets import AnthropicToolsetError, tool_call_from_toolset_block
 from ..run_bundle import ProviderCallUsage
 from .canonical_hash import canonical_json_sha256
 
@@ -445,6 +446,19 @@ class AnthropicModelIO(_NativeModelIOBase):
                 if text:
                     text_parts.append(text)
                 semantic_blocks.append(copy.deepcopy(block))
+                continue
+            if block_type == "tool_use" and "toolset_name" in block:
+                # A tool-set member (e.g. computer_toolset_20260801). Fold it
+                # into the host tool's canonical call; the semantic block keeps
+                # the native member shape for exact replay.
+                try:
+                    tool_calls.append(tool_call_from_toolset_block(block))
+                except AnthropicToolsetError as exc:
+                    raise ProviderReplayFrameError(str(exc)) from exc
+                semantic_block = copy.deepcopy(block)
+                if semantic_block.get("caller") == {"type": "direct"}:
+                    semantic_block.pop("caller")
+                semantic_blocks.append(semantic_block)
                 continue
             if block_type == "tool_use":
                 call_id = block.get("id")

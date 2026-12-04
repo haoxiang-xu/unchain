@@ -16,7 +16,7 @@ from anthropic.types import (
 
 from unchain.agent import Agent, MemoryModule, ToolsModule
 from unchain.kernel import ModelTurnRequest
-from unchain.kernel.provider_replay import set_provider_replay_frame
+from unchain.kernel.provider_replay import ProviderReplayFrameError, set_provider_replay_frame
 from unchain.kernel.state import RunState
 from unchain.memory import JsonFileSessionStore, MemoryManager
 from unchain.providers import AnthropicModelIO
@@ -490,11 +490,14 @@ def test_sdk_toolset_default_is_normalized_without_admitting_named_toolsets(tool
         assert replayed[0]["signature"] == "signed-data"
         assert "toolset_name" not in replayed[-1]
         assert len(requests) == 2
+        assert effects == [2]
     else:
-        with pytest.raises(ProviderMessageContractError, match="unknown fields: toolset_name"):
+        # An unregistered tool set is rejected when the response is parsed,
+        # before any host tool runs or a continuation is sent.
+        with pytest.raises(ProviderReplayFrameError, match="unsupported toolset"):
             loop.run([{"role": "user", "content": "call tool"}], **args)
         assert len(requests) == 1
-    assert effects == [2]
+        assert effects == []
 
 
 def test_unknown_text_extension_is_rejected_before_provider_continuation():

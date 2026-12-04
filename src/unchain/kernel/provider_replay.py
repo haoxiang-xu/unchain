@@ -67,6 +67,10 @@ def tool_schema_manifest(toolkit: Any, provider: str) -> dict[str, str]:
             # the wire (`{"type":"computer"}`). Give it a stable internal
             # manifest key without weakening validation for any other schema.
             name = "computer"
+        if not name:
+            from .anthropic_toolsets import anthropic_toolset_schema_name
+
+            name = anthropic_toolset_schema_name(schema, provider)
         normalized_name = str(name or "").strip()
         if not normalized_name or normalized_name in manifest:
             raise ProviderReplayFrameError(
