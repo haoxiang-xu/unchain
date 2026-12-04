@@ -22,9 +22,9 @@ dependencies = [
     # Security floors also apply to pip/editable installs, which do not read uv.lock.
     "anyio>=4.14.2",
     "certifi>=2026.10.19",
-    # Keep Intel macOS and 32-bit Windows support; cryptography 49 drops both.
-    # Defer GHSA-g6cj-pr64-35w5, GHSA-jwv3-5hgf-82ww and GHSA-m2h6-j472-rp4c.
-    "cryptography>=48.0.1,<49",
+    # Intel macOS uses the verified static wheel from unchain._crypto_build;
+    # never retain vulnerable releases as a platform fallback.
+    "cryptography>=51.0.0,<52",
     "idna>=3.15",
     "pyasn1>=0.6.5",
     "pydantic-settings>=2.14.2",

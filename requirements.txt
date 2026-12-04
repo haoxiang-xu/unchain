@@ -61,7 +61,7 @@ wcwidth==0.2.14
 zipp==3.23.0
 
 # Security floors for standalone installs of this legacy notebook environment.
-cryptography==48.0.1
+cryptography==51.0.0
 pyasn1==0.6.5
 pydantic-settings==2.14.2
 PyJWT==2.15.1
