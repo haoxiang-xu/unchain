@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..kernel.anthropic_toolsets import ANTHROPIC_TOOLSET_NAMES
+
 
 class ProviderMessageContractError(ValueError):
     """A provider message contains fields outside its exact wire contract."""
@@ -102,9 +104,13 @@ _ANTHROPIC_CONTENT_KEYS: dict[str, frozenset[str]] = {
     ),
     "thinking": frozenset({"signature", "thinking", "type"}),
     "redacted_thinking": frozenset({"data", "type"}),
-    "tool_use": frozenset({"cache_control", "caller", "id", "input", "name", "type"}),
+    # ``toolset_name`` marks a tool-set member (computer_toolset_20260801);
+    # results for a member must echo it.
+    "tool_use": frozenset(
+        {"cache_control", "caller", "id", "input", "name", "toolset_name", "type"}
+    ),
     "tool_result": frozenset(
-        {"cache_control", "content", "is_error", "tool_use_id", "type"}
+        {"cache_control", "content", "is_error", "tool_use_id", "toolset_name", "type"}
     ),
     "server_tool_use": frozenset(
         {"cache_control", "caller", "id", "input", "name", "type"}
@@ -245,6 +251,12 @@ def validate_anthropic_messages(messages: Any, *, field_name: str = "messages") 
             if unknown:
                 raise ProviderMessageContractError(
                     "anthropic", block_path, f"unknown fields: {', '.join(unknown)}"
+                )
+            if "toolset_name" in block and (
+                block["toolset_name"] not in ANTHROPIC_TOOLSET_NAMES
+            ):
+                raise ProviderMessageContractError(
+                    "anthropic", block_path, "unsupported toolset_name"
                 )
 
 

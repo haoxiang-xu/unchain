@@ -33,6 +33,7 @@ from unchain.journal.interaction_resolution_compat import (
     legacy_interaction_resolution_supersessions,
 )
 from unchain.kernel.types import ToolCall
+from unchain.kernel.anthropic_toolsets import toolset_tool_use_block
 from unchain.providers.request_lease import ProviderRequestSubject
 from unchain.tools.messages import (
     coalesce_provider_tool_result_messages,
@@ -2496,6 +2497,14 @@ def _native_tool_call_messages(
             arguments = call.arguments
             if not isinstance(arguments, Mapping):
                 return None
+            toolset_block = toolset_tool_use_block(
+                call_id=call.call_id,
+                name=call.name,
+                arguments=_plain(arguments),
+            )
+            if toolset_block is not None:
+                blocks.append(toolset_block)
+                continue
             blocks.append(
                 {
                     "type": "tool_use",
