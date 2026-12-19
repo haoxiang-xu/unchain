@@ -60,6 +60,11 @@ from .runtime import (
     snapshot_durable_tool_runtime_route,
 )
 from .types import ToolBatchState
+from ..kernel.anthropic_toolsets import (
+    batch_has_failed_toolset_result,
+    toolset_name_for_call,
+    toolset_skipped_result,
+)
 from .web_fetch_guard import web_fetch_failure_limit
 
 
@@ -414,6 +419,9 @@ class ToolExecutionHarness(BaseToolHarness):
             arguments=copy.deepcopy(tool_call.arguments),
             timeline_merge_policy=timeline_merge_policy,
         )
+
+        if self._toolset_batch_failed(context, tool_call, batch_state):
+            return self._skip_toolset_call(context, tool_call, batch_state)
 
         workspace_change_tracker = None
         workspace_snapshot_before = None
@@ -932,6 +940,66 @@ class ToolExecutionHarness(BaseToolHarness):
         return HarnessDelta(
             created_by=self.created_by,
             state_updates=state_updates,
+        )
+
+    @staticmethod
+    def _toolset_batch_failed(
+        context: ToolContext,
+        tool_call: ToolCall,
+        batch_state: ToolBatchState,
+    ) -> bool:
+        """Anthropic tool sets run in order and stop at the first failure.
+
+        Derived only from this turn's durable result messages, so a resumed
+        batch skips exactly the members a live batch would have skipped.
+        """
+
+        if str(context.provider or "").strip().lower() not in {"anthropic", "hyperspace"}:
+            return False
+        toolset_name = toolset_name_for_call(tool_call.name, tool_call.arguments)
+        if toolset_name is None:
+            return False
+        return batch_has_failed_toolset_result(
+            batch_state.result_messages,
+            toolset_name,
+        )
+
+    def _skip_toolset_call(
+        self,
+        context: ToolContext,
+        tool_call: ToolCall,
+        batch_state: ToolBatchState,
+    ) -> HarnessDelta:
+        tool_result = toolset_skipped_result(tool_call.name)
+        builder = get_provider_message_builder(context.provider)
+        result_messages = copy_messages(batch_state.result_messages)
+        result_messages.extend(
+            builder.build_tool_result_messages(tool_call=tool_call, tool_result=tool_result)
+        )
+        emit_loop_event(
+            context.loop,
+            context.callback,
+            "tool_result",
+            context.run_id,
+            iteration=context.iteration,
+            tool_name=tool_call.name,
+            call_id=tool_call.call_id,
+            result=copy.deepcopy(tool_result),
+        )
+        return HarnessDelta(
+            created_by=self.created_by,
+            state_updates={
+                "tool_batch_state": ToolBatchState(
+                    result_messages=result_messages,
+                    should_observe=batch_state.should_observe,
+                    awaiting_human_input=False,
+                    human_input_request=batch_state.human_input_request,
+                    human_input_tool_call_id=batch_state.human_input_tool_call_id,
+                    executed_call_ids=append_executed_call_id(
+                        batch_state, tool_call.call_id
+                    ),
+                ),
+            },
         )
 
     def _after_tool_batch(self, context: ToolContext) -> HarnessDelta | None:

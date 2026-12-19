@@ -18,6 +18,7 @@ from ..kernel.state import RunState
 from ..kernel.types import ModelTurnResult
 from ..retry import RetryConfig, RetryContext, fetch_turn_with_retry
 from ..tools.toolkit import Toolkit
+from ..kernel.anthropic_toolsets import toolset_tool_use_block
 from .base import ModelIO, ModelTurnRequest
 from .context_assembler import ProviderContextAssembler
 
@@ -151,18 +152,27 @@ def _fallback_assistant_messages(
             message["content"] = blocks
             semantic_messages.append(message)
             assistant_index = len(semantic_messages) - 1
-        tool_blocks = [
-            {
-                "type": "tool_use",
-                "id": call.call_id,
-                "name": call.name,
-                "input": _provider_object_arguments(
-                    call.arguments,
-                    provider=provider,
-                ),
-            }
-            for call in turn.tool_calls
-        ]
+        tool_blocks = []
+        for call in turn.tool_calls:
+            call_input = _provider_object_arguments(
+                call.arguments,
+                provider=provider,
+            )
+            toolset_block = toolset_tool_use_block(
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call_input,
+            )
+            tool_blocks.append(
+                toolset_block
+                if toolset_block is not None
+                else {
+                    "type": "tool_use",
+                    "id": call.call_id,
+                    "name": call.name,
+                    "input": call_input,
+                }
+            )
         if assistant_index is None:
             semantic_messages.append(
                 {"role": "assistant", "content": tool_blocks}

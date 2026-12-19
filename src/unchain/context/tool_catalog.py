@@ -520,6 +520,12 @@ def _schema_name(schema: dict[str, Any], *, provider: str) -> str:
         and schema.get("type") == "computer"
     ):
         candidates.append("computer")
+    if not candidates:
+        from unchain.kernel.anthropic_toolsets import anthropic_toolset_schema_name
+
+        toolset_name = anthropic_toolset_schema_name(schema, provider)
+        if toolset_name:
+            candidates.append(toolset_name)
     normalized = tuple(
         _canonical_text(candidate, "semantic schema tool name", identifier=True)
         for candidate in candidates

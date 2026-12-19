@@ -2128,7 +2128,48 @@ class ContextRuntime:
         approval_receipt_sha256 = ""
         terminal_handler = route.terminal_handler
         terminal_handler_manifest_sha256 = route.terminal_handler_manifest_sha256
-        if policy_result is not None and policy_result.blocked is not None:
+        from ..kernel.anthropic_toolsets import (
+            batch_has_failed_toolset_result,
+            toolset_name_for_call,
+            toolset_skipped_result,
+        )
+
+        skipped_toolset = None
+        if str(context.state.provider_state.provider or "").strip().lower() in {
+            "anthropic",
+            "hyperspace",
+        }:
+            skipped_toolset = toolset_name_for_call(tool_name, original_arguments)
+            if skipped_toolset is not None and not batch_has_failed_toolset_result(
+                context.state.tool_batch_state.result_messages,
+                skipped_toolset,
+            ):
+                skipped_toolset = None
+        if skipped_toolset is not None:
+            # Anthropic tool sets stop at the first failed member of a turn.
+            # Later members are answered without approval or execution; the
+            # decision comes from this turn's durable result messages.
+            skipped_result = toolset_skipped_result(tool_name)
+
+            def terminal_handler(_effective_arguments):
+                return DurableToolCompletionDraft(
+                    result=copy.deepcopy(skipped_result),
+                    should_observe=False,
+                )
+
+            terminal_handler_manifest_sha256 = _canonical_digest(
+                {
+                    "schema": "unchain.context_tool_terminal.v1",
+                    "terminal": {
+                        "kind": "anthropic_toolset_skipped",
+                        "tool_name": tool_name,
+                        "call_id": call_id,
+                        "toolset_name": skipped_toolset,
+                    },
+                }
+            )
+            confirmation = None
+        elif policy_result is not None and policy_result.blocked is not None:
             blocked = copy.deepcopy(policy_result.blocked)
 
             def terminal_handler(_effective_arguments):
