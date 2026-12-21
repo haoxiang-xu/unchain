@@ -16,7 +16,12 @@ from ..kernel.provider_replay import (
     tool_schema_manifest,
 )
 from ..kernel.types import ModelTurnResult, ToolCall
-from ..kernel.anthropic_toolsets import AnthropicToolsetError, tool_call_from_toolset_block
+from ..kernel.anthropic_toolsets import (
+    COMPUTER_TOOLSET_NAME,
+    TOOLSET_NAME_KEY,
+    AnthropicToolsetError,
+    tool_call_from_toolset_block,
+)
 from ..run_bundle import ProviderCallUsage
 from .canonical_hash import canonical_json_sha256
 
@@ -475,6 +480,10 @@ class AnthropicModelIO(_NativeModelIOBase):
                 if not isinstance(arguments, dict):
                     raise ProviderReplayFrameError(
                         "Anthropic tool_use input must be an object"
+                    )
+                if name == COMPUTER_TOOLSET_NAME and TOOLSET_NAME_KEY in arguments:
+                    raise ProviderReplayFrameError(
+                        "Anthropic computer tool_use input contains toolset transport metadata"
                     )
                 tool_calls.append(
                     ToolCall(

@@ -33,7 +33,12 @@ from unchain.journal.interaction_resolution_compat import (
     legacy_interaction_resolution_supersessions,
 )
 from unchain.kernel.types import ToolCall
-from unchain.kernel.anthropic_toolsets import toolset_tool_use_block
+from unchain.kernel.anthropic_toolsets import (
+    TOOLSET_OUTCOME_KEY,
+    apply_toolset_outcome,
+    is_toolset_call,
+    toolset_tool_use_block,
+)
 from unchain.providers.request_lease import ProviderRequestSubject
 from unchain.tools.messages import (
     coalesce_provider_tool_result_messages,
@@ -2701,12 +2706,14 @@ def _current_native_tool_batch(
         builder = get_provider_message_builder(provider)
         result_messages: list[dict[str, Any]] = []
         for _event, call in typed_calls:
+            result_event = batch.results_by_call_id[call.call_id]
+            tool_result = _native_tool_result_payload(result_event)
+            if provider in {"anthropic", "hyperspace"} and is_toolset_call(call):
+                tool_result = apply_toolset_outcome(tool_result, result_event.get(TOOLSET_OUTCOME_KEY))
             result_messages.extend(
                 builder.build_tool_result_messages(
                     tool_call=call,
-                    tool_result=_native_tool_result_payload(
-                        batch.results_by_call_id[call.call_id]
-                    ),
+                    tool_result=tool_result,
                 )
             )
         result_messages = coalesce_provider_tool_result_messages(

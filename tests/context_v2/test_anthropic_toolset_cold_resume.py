@@ -5,15 +5,23 @@ suspends. A fresh runtime (cold restart over the same durable stores) denies
 it. The second member must then be skipped without a new approval or any
 execution, and the continuation request must carry the exact native member
 history rebuilt from the durable journal.
+
+An approved member can also fail during execution. Result redaction and
+managed output projection must preserve the stop decision across that resume.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
 from tests.context_v2.test_context_provider_turn_cross_provider import _runtime
+from unchain.context.runtime import ContextToolPreparationPolicyResult
+from unchain.context.tool_executor import DurableToolCompletionDraft
 from unchain.memory import InMemorySessionStore, KernelMemoryRuntime
 from unchain.providers import AnthropicModelIO
 from unchain.kernel.anthropic_toolsets import TOOLSET_SKIPPED_TEXT
@@ -178,4 +186,100 @@ def test_cold_denial_skips_remaining_members_and_replays_native_history(tmp_path
     ]
     assert [b["tool_use_id"] for b in results] == ["toolu_click", "toolu_type"]
     assert all(b["toolset_name"] == "computer" and b["is_error"] is True for b in results)
+    assert results[1]["content"] == [{"type": "text", "text": TOOLSET_SKIPPED_TEXT}]
+
+
+@pytest.mark.parametrize("managed_output", [False, True])
+def test_approved_member_failure_stops_batch_after_completion_hook(tmp_path, managed_output):
+    send_calls: list[dict] = []
+    invocations: list[str] = []
+    prepared_members: list[str] = []
+    completed_members: list[str] = []
+    session_store = InMemorySessionStore()
+
+    def computer(
+        action: str, coordinate: list[int] | None = None, text: str = ""
+    ) -> dict:
+        invocations.append(action)
+        return {"ok": False, "result": "local input unavailable"}
+
+    def before_tool_call(*, tool_call, **_kwargs):
+        prepared_members.append(tool_call.call_id)
+        return ContextToolPreparationPolicyResult(arguments=tool_call.arguments)
+
+    def after_tool_call(*, request, raw_draft, **_kwargs):
+        completed_members.append(request.call_id)
+        return DurableToolCompletionDraft(
+            result={"result": "diagnostic recorded"},
+            should_observe=raw_draft.should_observe,
+        )
+
+    def build_loop():
+        runtime = replace(
+            _runtime(tmp_path),
+            tool_output_management_active=managed_output,
+            tool_preparation_policy=before_tool_call,
+            tool_completion_policy=after_tool_call,
+        )
+        loop = build_runtime_loop(
+            harnesses=list(runtime.build_harnesses()),
+            model_io=_model_io(send_calls),
+            memory_runtime=KernelMemoryRuntime.from_config(store=session_store),
+            semantic_context_owner=runtime.owner_id,
+        )
+        return loop, runtime
+
+    toolkit = Toolkit()
+    toolkit.register(Tool.from_callable(
+        computer,
+        description="Test the computer protocol without a desktop.",
+        parameters=[
+            {"name": "action", "type_": "string", "required": True},
+            {"name": "coordinate", "type_": "array", "items": {"type": "integer"}},
+            {"name": "text", "type_": "string"},
+        ],
+        requires_confirmation=True,
+        provider_native_specs={"anthropic": {"type": "computer_toolset_20260801"}},
+    ))
+
+    first_loop, first_runtime = build_loop()
+    suspended = first_loop.run(
+        messages=[{"role": "user", "content": "click then type"}],
+        callback=first_runtime.compose_event_callback(None),
+        session_id="toolset-hook",
+        provider="anthropic",
+        model="claude-opus-5-5",
+        toolkit=toolkit,
+        run_id="attempt-toolset-hook",
+        max_iterations=3,
+    )
+    assert suspended.status == "awaiting_interaction"
+    assert invocations == []
+
+    resumed_loop, resumed_runtime = build_loop()
+    resumed = resumed_loop.resume_interaction(
+        session_id="toolset-hook",
+        response={"approved": True},
+        callback=resumed_runtime.compose_event_callback(None),
+        toolkit=toolkit,
+    )
+
+    assert resumed.status == "completed", resumed.status
+    assert invocations == ["left_click"]
+    assert set(prepared_members) == {"toolu_click"}
+    assert completed_members == ["toolu_click"]
+    assert len(send_calls) == 2
+    messages = send_calls[1]["messages"]
+    validate_anthropic_messages(messages)
+    results = [
+        block
+        for message in messages
+        if message["role"] == "user" and isinstance(message["content"], list)
+        for block in message["content"]
+        if block.get("type") == "tool_result"
+    ]
+    assert [block["tool_use_id"] for block in results] == ["toolu_click", "toolu_type"]
+    assert all(block["toolset_name"] == "computer" and block["is_error"] is True for block in results)
+    assert "diagnostic recorded" in results[0]["content"][0]["text"]
+    assert "local input unavailable" not in results[0]["content"][0]["text"]
     assert results[1]["content"] == [{"type": "text", "text": TOOLSET_SKIPPED_TEXT}]

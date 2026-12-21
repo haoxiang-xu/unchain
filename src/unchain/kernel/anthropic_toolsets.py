@@ -41,12 +41,16 @@ ANTHROPIC_TOOLSET_NAME_BY_TYPE = {COMPUTER_TOOLSET_TYPE: COMPUTER_TOOLSET_NAME}
 
 TOOLSET_NAME_KEY = "toolset_name"
 TOOLSET_MEMBER_KEY = "action"
+_HOST_ROUTING_KEYS = frozenset(
+    {TOOLSET_NAME_KEY, TOOLSET_MEMBER_KEY, "type", "actions", "provider", "protocol"}
+)
 
 # Anthropic's documented text for members skipped after an earlier failure.
 TOOLSET_SKIPPED_TEXT = (
     "Not executed: an earlier computer action in this turn failed."
 )
 TOOLSET_SKIPPED_RESULT_KEY = "toolset_skipped"
+TOOLSET_OUTCOME_KEY = "anthropic_toolset_outcome"
 
 
 def anthropic_toolset_schema_name(schema: Any, provider: Any) -> str | None:
@@ -67,7 +71,7 @@ def tool_call_from_toolset_block(block: Mapping[str, Any]) -> ToolCall:
     """Fold one member ``tool_use`` block into the canonical host ToolCall."""
 
     toolset_name = block.get(TOOLSET_NAME_KEY)
-    if toolset_name not in ANTHROPIC_TOOLSET_NAMES:
+    if not isinstance(toolset_name, str) or toolset_name not in ANTHROPIC_TOOLSET_NAMES:
         raise AnthropicToolsetError(
             f"Anthropic tool_use names unsupported toolset {toolset_name!r}"
         )
@@ -80,8 +84,8 @@ def tool_call_from_toolset_block(block: Mapping[str, Any]) -> ToolCall:
         raise AnthropicToolsetError("Anthropic toolset tool_use is missing name")
     if not isinstance(member_input, Mapping):
         raise AnthropicToolsetError("Anthropic toolset tool_use input must be an object")
-    if TOOLSET_MEMBER_KEY in member_input or TOOLSET_NAME_KEY in member_input:
-        # The fold would be ambiguous and could not be projected back exactly.
+    if _HOST_ROUTING_KEYS.intersection(member_input):
+        # Only the outer member determines which host action and protocol run.
         raise AnthropicToolsetError(
             "Anthropic toolset tool_use input uses a reserved key"
         )
@@ -99,7 +103,9 @@ def toolset_name_for_call(name: Any, arguments: Any) -> str | None:
     if not isinstance(arguments, Mapping):
         return None
     toolset_name = arguments.get(TOOLSET_NAME_KEY)
-    if toolset_name not in ANTHROPIC_TOOLSET_NAMES or name != toolset_name:
+    if not isinstance(toolset_name, str) or name != toolset_name:
+        return None
+    if toolset_name not in ANTHROPIC_TOOLSET_NAMES:
         return None
     member = arguments.get(TOOLSET_MEMBER_KEY)
     if not isinstance(member, str) or not member:
@@ -166,6 +172,23 @@ def toolset_skipped_result(tool_name: str) -> dict[str, Any]:
         "tool": tool_name,
         "result": TOOLSET_SKIPPED_TEXT,
     }
+
+
+def toolset_outcome(result: Any) -> str | None:
+    if isinstance(result, Mapping) and result.get(TOOLSET_SKIPPED_RESULT_KEY) is True:
+        return "skipped"
+    return "error" if toolset_result_is_error(result) else None
+
+
+def apply_toolset_outcome(result: Any, outcome: Any) -> Any:
+    """Keep protocol control facts independent of a paged or redacted output."""
+    if outcome == "skipped":
+        return toolset_skipped_result(COMPUTER_TOOLSET_NAME)
+    if outcome == "error":
+        payload = dict(result) if isinstance(result, Mapping) else {"result": result}
+        payload["ok"] = False
+        return payload
+    return result
 
 
 def batch_has_failed_toolset_result(result_messages: Any, toolset_name: str) -> bool:
