@@ -1683,6 +1683,14 @@ class ContextRuntime:
 
         from ..journal import EventCursor, SideEffectRecoveryState
         from ..journal.models import _thaw_json
+        from ..kernel.anthropic_toolsets import (
+            TOOLSET_NAME_KEY,
+            TOOLSET_SKIPPED_RESULT_KEY,
+            batch_has_failed_toolset_result,
+            toolset_name_for_call,
+            toolset_result_is_error,
+            toolset_skipped_result,
+        )
         from ..kernel.types import ToolCall
         from .tool_boundary import (
             DurableToolApprovalState,
@@ -1690,6 +1698,7 @@ class ContextRuntime:
             _canonical_digest,
         )
         from .tool_executor import (
+            DurableToolCompletionDraft,
             DurableToolExecutionRequest,
             DurableToolExecutor,
             DurableToolExecutorContractError,
@@ -1792,6 +1801,44 @@ class ContextRuntime:
                 iteration=iteration,
             )
 
+        native_toolset = None
+        if str(context.state.provider_state.provider or "").strip().lower() in {
+            "anthropic",
+            "hyperspace",
+        }:
+            native_toolset = toolset_name_for_call(tool_name, original_arguments)
+        skip_member = native_toolset is not None and batch_has_failed_toolset_result(
+            context.state.tool_batch_state.result_messages, native_toolset
+        )
+
+        def complete_tool(*, request, raw_draft, effective_arguments, artifacts):
+            raw_result = raw_draft.result
+            if (
+                native_toolset is not None
+                and isinstance(raw_result, Mapping)
+                and raw_result.get(TOOLSET_SKIPPED_RESULT_KEY) is True
+            ):
+                return raw_draft
+            member_failed = native_toolset is not None and toolset_result_is_error(raw_result)
+            draft = self.tool_completion_policy(
+                context=context, request=request, raw_draft=raw_draft,
+                effective_arguments=effective_arguments, artifacts=artifacts,
+            )
+            if not member_failed or type(draft) is not DurableToolCompletionDraft:
+                return draft
+            # Hooks can redact the result but cannot clear a member failure.
+            result = _thaw_json(draft.result)
+            if not isinstance(result, dict):
+                result = {"result": result}
+            result["ok"] = False
+            return DurableToolCompletionDraft(
+                result=result,
+                should_observe=draft.should_observe,
+                state_transition=draft.state_transition,
+            )
+
+        completion_policy = complete_tool if self.tool_completion_policy is not None else None
+
         if recovery.state in {
             SideEffectRecoveryState.SEALED_COMPLETION_FINALIZABLE,
             SideEffectRecoveryState.TERMINAL_RESULT_REUSABLE,
@@ -1859,13 +1906,7 @@ class ContextRuntime:
                 execution_guard=guard_binding.guard,
                 expected_guard_chain=guard_binding.chain,
                 bootstrap_binding=guard_binding,
-                completion_policy=(
-                    (lambda *, request, raw_draft, effective_arguments, artifacts:
-                        self.tool_completion_policy(context=context, request=request,
-                            raw_draft=raw_draft, effective_arguments=effective_arguments,
-                            artifacts=artifacts))
-                    if self.tool_completion_policy is not None else None
-                ),
+                completion_policy=completion_policy,
             )
             permit_key = (*attempt_key, call_id)
             with self._tool_permit_lock:
@@ -1931,7 +1972,6 @@ class ContextRuntime:
         )
         from ..tools.runtime import snapshot_durable_tool_exposure_plan
         from ..tools.toolkit import Toolkit
-        from .tool_executor import DurableToolCompletionDraft
 
         if not isinstance(toolkit, Toolkit):
             raise DurableToolExecutorContractError(
@@ -2020,18 +2060,22 @@ class ContextRuntime:
                 hook_resume_consumed = True
         policy_result = None
         policy_arguments = copy.deepcopy(original_arguments)
-        if self.tool_preparation_policy is not None:
+        if native_toolset is not None:
+            # This is provider transport metadata, not a host tool parameter.
+            policy_arguments.pop(TOOLSET_NAME_KEY)
+        host_tool_call = ToolCall(call_id=call_id, name=tool_name, arguments=policy_arguments)
+        if self.tool_preparation_policy is not None and not skip_member:
             try:
                 policy_arguments = normalize_tool_arguments(
                     toolkit=toolkit,
-                    tool_call=trusted_tool_call,
+                    tool_call=host_tool_call,
                     validate_schema=True,
                 )
             except Exception as exc:
                 raise DurableToolExecutorContractError(
                     "tool preparation policy requires valid tool arguments"
                 ) from exc
-        if self.tool_preparation_policy is not None:
+        if self.tool_preparation_policy is not None and not skip_member:
             try:
                 candidate = self.tool_preparation_policy(
                     context=trusted_context,
@@ -2115,11 +2159,11 @@ class ContextRuntime:
                 arguments=copy.deepcopy(policy_result.arguments),
             )
             if policy_result is not None
-            else trusted_tool_call
+            else host_tool_call
         )
 
         effective_arguments = copy.deepcopy(
-            original_arguments
+            host_tool_call.arguments
             if policy_result is None
             else policy_result.arguments
         )
@@ -2128,7 +2172,31 @@ class ContextRuntime:
         approval_receipt_sha256 = ""
         terminal_handler = route.terminal_handler
         terminal_handler_manifest_sha256 = route.terminal_handler_manifest_sha256
-        if policy_result is not None and policy_result.blocked is not None:
+        if skip_member:
+            # Anthropic tool sets stop at the first failed member of a turn.
+            # Later members are answered without approval or execution; the
+            # decision comes from this turn's durable result messages.
+            skipped_result = toolset_skipped_result(tool_name)
+
+            def terminal_handler(_effective_arguments):
+                return DurableToolCompletionDraft(
+                    result=copy.deepcopy(skipped_result),
+                    should_observe=False,
+                )
+
+            terminal_handler_manifest_sha256 = _canonical_digest(
+                {
+                    "schema": "unchain.context_tool_terminal.v1",
+                    "terminal": {
+                        "kind": "anthropic_toolset_skipped",
+                        "tool_name": tool_name,
+                        "call_id": call_id,
+                        "toolset_name": native_toolset,
+                    },
+                }
+            )
+            confirmation = None
+        elif policy_result is not None and policy_result.blocked is not None:
             blocked = copy.deepcopy(policy_result.blocked)
 
             def terminal_handler(_effective_arguments):
@@ -2361,13 +2429,7 @@ class ContextRuntime:
             execution_guard=guard_binding.guard,
             expected_guard_chain=guard_binding.chain,
             bootstrap_binding=guard_binding,
-            completion_policy=(
-                (lambda *, request, raw_draft, effective_arguments, artifacts:
-                    self.tool_completion_policy(context=context, request=request,
-                        raw_draft=raw_draft, effective_arguments=effective_arguments,
-                        artifacts=artifacts))
-                if self.tool_completion_policy is not None else None
-            ),
+            completion_policy=completion_policy,
         )
         invocation = executor.bind_invocation(
             request=request,
@@ -2567,9 +2629,15 @@ class ContextRuntime:
     def project_tool_result_for_model(self, context: HarnessContext, receipt):
         """Return the attempt manager's fresh view without altering the receipt."""
 
+        from ..journal.models import _thaw_json
+        from ..kernel.anthropic_toolsets import (
+            TOOLSET_OUTCOME_KEY,
+            apply_toolset_outcome,
+            is_toolset_call,
+            toolset_outcome,
+        )
         from .tool_boundary import DurableToolResultReceipt
         from .tool_executor import DurableToolCompletionReceipt
-        from ..journal.models import _thaw_json
 
         if not isinstance(context, HarnessContext):
             raise TypeError("tool result projection requires a HarnessContext")
@@ -2583,9 +2651,19 @@ class ContextRuntime:
             raise ContextExecutionBundleError(
                 "tool result receipt does not match the bound attempt"
             )
+        member_outcome = None
+        if (
+            str(context.state.provider_state.provider or "").lower() in {"anthropic", "hyperspace"}
+            and is_toolset_call(context.event.get("tool_call"))
+        ):
+            recovery = bundle.tool_boundary.sink.recover_tool_side_effect(receipt.call_id)
+            if recovery.result_event is not None:
+                member_outcome = recovery.result_event.payload.get(TOOLSET_OUTCOME_KEY)
+            if member_outcome is None:
+                member_outcome = toolset_outcome(receipt.visible_result)
         manager = bundle.tool_output_manager
         if not manager.active:
-            return _thaw_json(receipt.visible_result)
+            return apply_toolset_outcome(_thaw_json(receipt.visible_result), member_outcome)
         projection = receipt.model_projection
         if (
             not isinstance(projection, Mapping)
@@ -2603,10 +2681,11 @@ class ContextRuntime:
             if isinstance(receipt, DurableToolResultReceipt)
             else receipt.result_artifact
         )
-        return project_context_output_for_model(
+        projected = project_context_output_for_model(
             _thaw_json(projection["result"]),
             source_ref=source_artifact.ref,
         )
+        return apply_toolset_outcome(projected, member_outcome)
 
     def emit_persisted_tool_result(
         self,

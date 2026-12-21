@@ -26,6 +26,11 @@ from unchain.journal.models import (
     _sha256,
     _thaw_json,
 )
+from unchain.kernel.anthropic_toolsets import (
+    TOOLSET_OUTCOME_KEY,
+    toolset_name_for_call,
+    toolset_outcome,
+)
 
 from .artifacts import (
     MAX_INLINE_TOOL_RESULT_BYTES,
@@ -909,6 +914,14 @@ class DurableToolBoundary:
             raise DurableToolBoundaryCorruptError(
                 "stateful tool completion has no durable seal"
             )
+        member_outcome = None
+        if toolset_name_for_call(
+            authorization.tool_name, recovery.intent_event.payload.get("arguments")
+        ) is not None:
+            content = self._projector.artifacts.read_full(
+                artifactization.artifact, remaining_budget_bytes=artifactization.result_bytes
+            )
+            member_outcome = toolset_outcome(json.loads(content))
         draft = self._projector.project_prepared_tool_result(
             {
                 "type": "tool_result",
@@ -917,6 +930,7 @@ class DurableToolBoundary:
                 "tool_name": authorization.tool_name,
                 "call_id": authorization.call_id,
                 "tool_result_policy": tool_result_policy,
+                TOOLSET_OUTCOME_KEY: member_outcome,
                 "execution_subject": authorization.execution_subject.to_dict(),
                 "execution_subject_sha256": (
                     authorization.execution_subject.sha256

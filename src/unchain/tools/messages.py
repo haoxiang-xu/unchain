@@ -5,6 +5,12 @@ import json
 from typing import Any, Protocol, runtime_checkable
 
 from ..kernel.types import ToolCall
+from ..kernel.anthropic_toolsets import (
+    TOOLSET_SKIPPED_RESULT_KEY,
+    TOOLSET_SKIPPED_TEXT,
+    toolset_name_for_call,
+    toolset_result_is_error,
+)
 
 
 # ── rich tool result: content_blocks vocabulary ─────────────────────────────
@@ -198,6 +204,21 @@ class AnthropicMessageBuilder(_ProviderMessageBuilderBase):
         tool_call: ToolCall,
         tool_result: dict,
     ) -> list[dict]:
+        toolset_name = toolset_name_for_call(
+            getattr(tool_call, "name", None),
+            getattr(tool_call, "arguments", None),
+        )
+        if toolset_name is not None:
+            return [{
+                "role": "user",
+                "content": [
+                    self._toolset_result_block(
+                        tool_call=tool_call,
+                        tool_result=tool_result,
+                        toolset_name=toolset_name,
+                    )
+                ],
+            }]
         blocks = _content_blocks(tool_result)
         if blocks is None:
             content: Any = json.dumps(tool_result, default=str, ensure_ascii=False)
@@ -211,6 +232,51 @@ class AnthropicMessageBuilder(_ProviderMessageBuilderBase):
                 "content": content,
             }],
         }]
+
+    def _toolset_result_block(
+        self,
+        *,
+        tool_call: ToolCall,
+        tool_result: Any,
+        toolset_name: str,
+    ) -> dict:
+        """Result for a tool-set member: echo ``toolset_name``; mark failures.
+
+        A failed, denied or skipped member is ``is_error`` so the model (and
+        the batch gate in the tool harness) stops the rest of the turn.
+        """
+
+        is_error = toolset_result_is_error(tool_result)
+        if (
+            isinstance(tool_result, dict)
+            and tool_result.get(TOOLSET_SKIPPED_RESULT_KEY) is True
+        ):
+            content: Any = [{"type": "text", "text": TOOLSET_SKIPPED_TEXT}]
+        else:
+            blocks = _content_blocks(tool_result)
+            if blocks is not None and not is_error:
+                content = self._native_blocks(blocks)
+            else:
+                payload = tool_result
+                if isinstance(tool_result, dict) and blocks is not None:
+                    payload = {
+                        key: value
+                        for key, value in tool_result.items()
+                        if key != CONTENT_BLOCKS_KEY
+                    }
+                content = [{
+                    "type": "text",
+                    "text": json.dumps(payload, default=str, ensure_ascii=False),
+                }]
+        block = {
+            "type": "tool_result",
+            "tool_use_id": tool_call.call_id,
+            "toolset_name": toolset_name,
+            "content": content,
+        }
+        if is_error:
+            block["is_error"] = True
+        return block
 
     @staticmethod
     def _native_blocks(blocks: list[dict]) -> list[dict]:

@@ -27,6 +27,10 @@ from unchain.journal.provider_wire import (
     PROVIDER_WIRE_SNAPSHOT_EVENT_TYPE,
     provider_wire_snapshot_event_fields,
 )
+from unchain.kernel.anthropic_toolsets import (
+    AnthropicToolsetError,
+    tool_call_from_toolset_block,
+)
 from unchain.providers.wire_envelope import ProviderWireEnvelope
 
 from ..durability import mark_durable_persistence_failure
@@ -389,6 +393,17 @@ def _validate_semantic_tool_call_group(
                 continue
             for block in blocks:
                 if not isinstance(block, Mapping) or block.get("type") != "tool_use":
+                    continue
+                if "toolset_name" in block:
+                    try:
+                        folded = tool_call_from_toolset_block(_plain(block))
+                    except AnthropicToolsetError as exc:
+                        raise ContextCompileCoordinatorError(
+                            "provider result semantic tool call is invalid"
+                        ) from exc
+                    observed.append(
+                        (folded.call_id, folded.name, _plain(folded.arguments))
+                    )
                     continue
                 call_id = str(block.get("id") or "").strip()
                 name = str(block.get("name") or "").strip()

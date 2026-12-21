@@ -1062,6 +1062,11 @@ class CanonicalSemanticEventProjector:
         # output reduction happens only at the model-visible projection edge;
         # changing this receipt would invalidate its sealed-result verifier.
         result_fields = artifactization.event_fields()
+        from ..kernel.anthropic_toolsets import TOOLSET_OUTCOME_KEY
+
+        member_outcome = event.get(TOOLSET_OUTCOME_KEY)
+        if member_outcome in ("error", "skipped"):
+            result_fields[TOOLSET_OUTCOME_KEY] = member_outcome
         model_projection: dict[str, Any] | None = None
         manager = self.bound_tool_output_manager
         if manager is not None and manager.active:
