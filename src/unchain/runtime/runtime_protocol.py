@@ -267,6 +267,7 @@ _PROTOCOLS = (
             "memory_workspace",
             "provider_context_limit_recovery_v1",
             "small_tool_output_inline_v1",
+            "subagent_handoff_contract_v1",
             "tool_output_management_v1",
         ),
     ),

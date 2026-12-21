@@ -368,6 +368,22 @@ Full bilingual docs with skills chapters and API reference:
 
 See [docs/README.en.md](docs/README.en.md) for the full reading guide.
 
+## Intel macOS source installs
+
+Intel macOS remains supported through a verified static cryptography build.
+From a source checkout, use an x86_64 Python 3.12 environment with Xcode command
+line tools, make, Perl and Rust installed:
+
+```bash
+PYTHONPATH=src python -m unchain._crypto_build --output-dir /absolute/wheelhouse
+python -m pip install --find-links /absolute/wheelhouse .
+python -m unchain._crypto_runtime
+```
+
+PuPu's Intel package builder performs this preparation automatically. Packaged
+app users do not need build tools. Old cryptography versions are never used as
+a compatibility fallback.
+
 ## License
 
 [Apache 2.0](LICENSE)

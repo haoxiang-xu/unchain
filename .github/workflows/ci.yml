@@ -14,6 +14,45 @@ permissions:
   contents: read
 
 jobs:
+  intel-crypto:
+    name: Intel macOS patched crypto
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Build verified Intel dependency without legacy fallback
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m pip install --upgrade pip
+          python -m unchain._crypto_build --output-dir "$RUNNER_TEMP/intel-crypto"
+          python -m pip install "$RUNNER_TEMP"/intel-crypto/cryptography-*.whl
+          python -m pip install -e ".[dev]"
+          python -m pip check
+      - name: Prove actual Intel imports and encrypted-data compatibility
+        run: |
+          python -m unchain._crypto_runtime > "$RUNNER_TEMP/intel-crypto/runtime-proof.json"
+          python - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "intel-crypto"
+          proof = json.loads((root / "runtime-proof.json").read_text())
+          assert proof["architecture"] == "x86_64", proof
+          assert proof["openssl_version"].startswith("OpenSSL 3.5.10 "), proof
+          assert Path(proof["unchain_origin"]).resolve().is_relative_to(Path.cwd() / "src")
+          links = subprocess.check_output(["otool", "-L", proof["native_extension"]], text=True)
+          assert not any(name in links for name in ("libcrypto", "libssl", "/opt/homebrew/", "/usr/local/opt/")), links
+          (root / "native-linkage.txt").write_text(links)
+          PY
+          python -m pytest -q tests/test_crypto_build.py tests/test_crypto_runtime.py tests/test_skeleton_kernel_auth.py tests/test_skeleton_runtime_protocol.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-crypto-evidence
+          path: ${{ runner.temp }}/intel-crypto/
   pytest:
     name: Python 3.12 full suite
     runs-on: ubuntu-latest

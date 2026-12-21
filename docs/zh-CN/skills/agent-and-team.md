@@ -38,6 +38,25 @@
 - `Agent.run()` 的 per-call 覆盖：`max_iterations`、`payload`、`callback`、`on_tool_confirm`、`on_human_input`、`on_max_iterations`、`session_id`、`memory_namespace`、`tool_runtime_config`。
 - Completion policy 通过 `PoliciesModule(completion_policy=...)` 显式启用。不配置时，`PreparedAgent` 返回第一次 completed 的 `KernelRunResult`；kernel loop 不会隐藏执行 repair turn。
 
+## 子任务的持久化交接契约
+
+使用工厂的 Context 运行时共享同一个 `ContextSubagentCompletionSink` 和输入/完成
+工厂，包含 `TaskStateContextRuntime`；旧的 task-state sink 名称保留为别名。
+`unchain.subagents.completion` 的 `DurableSubagentCompletionSink` 将输入准备和
+完成记录作为完整契约，缺少必要能力时在子任务执行前抛出
+`SubagentHandoffContractError`。安全诊断只含 code、阶段、缺失能力和 provider/sink
+类型，不含任务文本。
+
+每次调用绑定父运行和工具调用 ID。完全相同的已完成调用可以恢复结果；身份变化、
+取消、已开始但没有可复用完成记录的任务不能静默重跑。`DurabilityModule` 独立于
+ephemeral 语义记忆传播完全相同的父 runtime。嵌套图适配器必须保留其 store 和借用的
+执行 guard。
+
+`SubagentModule` 为子事件提供原始 host observer。子运行由自己的 Context runtime
+持久化；转发事件不能让父 runtime 再次持久化。明确没有 observer 时保持没有。
+原生 Skeleton 子任务保留图完成与等待规则；非工厂 Context 和旧式仅记录 observer
+仍是明确区分的兼容路径。
+
 ## 常见陷阱
 
 - `Agent.run()` 返回单一 `KernelRunResult`（frozen dataclass），不是 `(messages, bundle)` 元组。

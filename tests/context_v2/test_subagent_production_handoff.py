@@ -19,6 +19,12 @@ from unchain.context.factory import (
     DurableContextRuntimeFactory,
 )
 from unchain.context.runtime import ContextRuntime
+from unchain.context import (
+    BoundContextTaskStateReader,
+    ContextTaskStateReadOutcome,
+    PinnedTaskState,
+)
+from unchain.context.task_state_runtime import TaskStateContextRuntime
 from unchain.durability import is_durable_persistence_failure
 from unchain.execution import ExecutionRuntime
 from unchain.journal import ArtifactRef, JournalRepositoryError
@@ -768,9 +774,38 @@ class _DurableInputInspectingChild:
         )
 
 
+class _HandoffTaskStateReader(BoundContextTaskStateReader):
+    def read_for_context(self):
+        return ContextTaskStateReadOutcome.from_state(
+            PinnedTaskState(
+                state_id="handoff-task-state",
+                revision=1,
+                objective="preserve the exact delegated task across restart",
+                success_criteria=("reuse the durable completion without rerunning",),
+            )
+        )
+
+
+def _handoff_runtime(runtime_type, *, owner_id, execution_factory):
+    options = {}
+    if runtime_type is TaskStateContextRuntime:
+        options["task_state_reader_resolver"] = lambda bundle: (
+            _HandoffTaskStateReader(
+                f"task-state-{bundle.attempt.attempt_id}"
+            )
+        )
+    return runtime_type.from_factory(
+        owner_id=owner_id,
+        execution_factory=execution_factory,
+        **options,
+    )
+
+
+@pytest.mark.parametrize("runtime_type", [ContextRuntime, TaskStateContextRuntime])
 @pytest.mark.parametrize("template_name", [None, "research-template"])
 def test_dynamic_and_template_child_use_exact_durable_input_and_restart_replay(
     template_name,
+    runtime_type,
 ) -> None:
     execution_id = f"durable-child-{template_name or 'dynamic'}"
     journal = _Journal(execution_id)
@@ -786,7 +821,8 @@ def test_dynamic_and_template_child_use_exact_durable_input_and_restart_replay(
             raise AssertionError("prepared child must bypass free-form input ingress")
         return _current_input(context, attempt)
 
-    runtime = ContextRuntime.from_factory(
+    runtime = _handoff_runtime(
+        runtime_type,
         owner_id=f"context-v2-{execution_id}",
         execution_factory=DurableContextRuntimeFactory(
             bundle_builder=build,
@@ -883,7 +919,8 @@ def test_dynamic_and_template_child_use_exact_durable_input_and_restart_replay(
     assert child.calls == 1
     assert len(journal.events) == first_event_count
 
-    restarted = ContextRuntime.from_factory(
+    restarted = _handoff_runtime(
+        runtime_type,
         owner_id=f"context-v2-{execution_id}-restarted",
         execution_factory=DurableContextRuntimeFactory(
             bundle_builder=lambda _attempt: parent_bundle,

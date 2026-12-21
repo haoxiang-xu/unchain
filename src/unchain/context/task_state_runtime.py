@@ -14,14 +14,11 @@ import threading
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from unchain.journal import AttemptRef
-from unchain.journal.models import _required_text
 from unchain.kernel.harness import HarnessContext
-from unchain.subagents.types import SubagentResult
 
 from .factory import ContextExecutionBundle, DurableContextRuntimeFactory
 from .ports import BoundContextTaskStateReader
-from .runtime import ContextRequestFactory, ContextRuntime
+from .runtime import ContextRequestFactory, ContextRuntime, ContextSubagentCompletionSink
 from .task_state_request_factory import TaskStateContextRequestFactory
 
 
@@ -36,40 +33,9 @@ class TaskStateContextRuntimeError(RuntimeError):
     """The additive compile runtime could not bind to a verified bundle."""
 
 
-@dataclass(frozen=True)
-class TaskStateContextSubagentCompletionSink:
-    """Subagent completion sink compatible with the sanctioned runtime subtype."""
-
-    _runtime: TaskStateContextRuntime = field(repr=False, compare=False)
-    parent_attempt: AttemptRef
-    call_id: str
-
-    def __post_init__(self) -> None:
-        if not isinstance(self._runtime, TaskStateContextRuntime):
-            raise TypeError(
-                "task-state subagent completion sink requires its bound runtime"
-            )
-        if not isinstance(self.parent_attempt, AttemptRef):
-            object.__setattr__(
-                self,
-                "parent_attempt",
-                AttemptRef.from_dict(self.parent_attempt),
-            )
-        object.__setattr__(
-            self,
-            "call_id",
-            _required_text(self.call_id, "call_id", identifier=True),
-        )
-
-    def record(self, *, child_run_id: str, result: SubagentResult):
-        if type(result) is not SubagentResult:
-            raise TypeError("subagent completion requires an exact SubagentResult")
-        return self._runtime._record_subagent_completion(
-            parent_attempt=self.parent_attempt,
-            call_id=self.call_id,
-            child_run_id=child_run_id,
-            result=result,
-        )
+# Keep the historical import without maintaining a second, partial lifecycle.
+# All Context runtime variants inherit the same preparation/completion factory.
+TaskStateContextSubagentCompletionSink = ContextSubagentCompletionSink
 
 
 @dataclass(frozen=True)
@@ -226,26 +192,6 @@ class TaskStateContextRuntime(ContextRuntime):
                 "task-state compile occurred before bootstrap binding"
             )
         return runtime.compile_context(context)
-
-    def prepare_subagent_completion_sink(
-        self,
-        context: HarnessContext,
-        *,
-        call_id: str,
-    ) -> TaskStateContextSubagentCompletionSink | None:
-        if self.execution_factory is None:
-            return None
-        if not isinstance(context, HarnessContext):
-            raise TypeError("subagent completion binding requires HarnessContext")
-        bundle = self._bundle_for_context(context)
-        key = self._bundle_key(bundle)
-        self._raise_latched_failure(key)
-        return TaskStateContextSubagentCompletionSink(
-            _runtime=self,
-            parent_attempt=bundle.attempt,
-            call_id=call_id,
-        )
-
 
 __all__ = [
     "TaskStateContextRuntime",
